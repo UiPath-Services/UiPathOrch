@@ -4463,18 +4463,6 @@ public partial class OrchAPISession : IDisposable
         return res?.productAllocations ?? [];
     }
 
-    // Cache-facing overload: resolves the services to ask about from the tenant's own
-    // catalog, so the cache can be keyed by the tenant GUID alone. "tenant" is the
-    // pseudo-service granting the consumable units and is not in that catalog.
-    public IEnumerable<ServiceLicense> GetPmServiceLicenses(string? partitionGlobalId, string tenantGlobalId)
-    {
-        if (string.IsNullOrEmpty(partitionGlobalId) || string.IsNullOrEmpty(tenantGlobalId)) return [];
-        var tenantRow = GetPmLicenseAllocations(partitionGlobalId)
-            .FirstOrDefault(a => string.Equals(a?.tenant?.id, tenantGlobalId, StringComparison.OrdinalIgnoreCase));
-        var services = (tenantRow?.services ?? []).Concat(["tenant"]).Distinct();
-        return GetPmServiceLicenses(partitionGlobalId, tenantGlobalId, services);
-    }
-
     // This is an undocumented API.
     // Returns the tenant's license grouped by the service that grants each product code.
     // Only codes with a non-zero allocation are returned, so an absent code means 0 —

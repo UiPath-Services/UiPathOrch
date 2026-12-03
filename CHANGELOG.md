@@ -4,6 +4,23 @@ All notable changes to UiPathOrch are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- **A drive that lacks a scope no longer blocks the other drives of its organization.**
+  Organization data (`Pm*` users, groups, licences, tenants and the rest) is fetched once and
+  shared by every drive of the organization, and so was a failure: when a drive whose external
+  application had no `PM.License` scope met a 403 on `Get-PmLicenseServiceAllocation`, a signed-in
+  user's drive in the same organization answered `"Error"` without sending a request, though it
+  would have been allowed, until `Clear-OrchCache`. A failure is now remembered for the drive
+  that met it alone. The data is still shared, so once any drive has read it, a drive whose own
+  request failed is served it too. `Clear-OrchCache` still clears the whole organization's entries.
+- **`Get-PmLicenseServiceAllocation` and `Set-PmLicenseAllocation` read the organization's tenant
+  allocations once.** Reading one tenant's service licences fetched the whole organization's
+  tenant allocations again, past the cache, so a four-tenant organization sent the same request
+  five times. It now comes from the cache the cmdlets already filled.
+
 ## [1.26.0] - 2026-11-22
 
 UiPathOrch works on Linux and macOS as it does on Windows: sign-in and pages that cannot open a

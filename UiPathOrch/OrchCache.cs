@@ -284,7 +284,12 @@ public class ListCachePerOrganization<T> : ITenantCacheClearable
 {
     private readonly OrchDriveInfoBase _drive;
     private static readonly ConcurrentDictionary<string, List<T>> _cache = [];
-    private static readonly ExceptionsCachePer<string> _exception = new(); // Holds per-org exceptions
+    // Failures are kept per (org, drive), not per org: the data is shared across the org's drives,
+    // but a failure belongs to the drive that met it. Drives in one org can carry different scopes,
+    // so a 403 on a drive without PM.License must not stop a drive that has it (2026-12-03: a
+    // confidential-app drive's 403 on tenantAllocations made a signed-in user's drive in the same
+    // org fail without sending a request).
+    private static readonly ExceptionsCachePer<(string orgKey, string drive)> _exception = new();
     // Per-partition lock for the list fetch path. Same partition → same lock
     // instance → fetch serialized; different partitions → different locks →
     // parallel. Replaces the prior instance-_lock-guards-a-static-cache anti-
@@ -305,8 +310,8 @@ public class ListCachePerOrganization<T> : ITenantCacheClearable
     // a detail fetch on the same org can proceed concurrently.
     private static readonly ConcurrentDictionary<string, object> _detailedPartitionLocks = new();
     private readonly Func<string, string, T?>? _getterDetailed;
-    // Exception cache for detailed organization entity retrieval keyed by (org key, id)
-    private static readonly ExceptionsCachePer<(string orgKey, string id)> _exceptionDetailed = new(); // Holds per (org, id) exceptions
+    // Exception cache for detailed organization entity retrieval, per (org, drive, id); see _exception.
+    private static readonly ExceptionsCachePer<(string orgKey, string drive, string id)> _exceptionDetailed = new();
 
     public ListCachePerOrganization(
         OrchDriveInfoBase drive,
@@ -340,35 +345,36 @@ public class ListCachePerOrganization<T> : ITenantCacheClearable
         // Stored under the org key (server + partition), fetched by the partition.
         var orgKey = _drive.OrgKeyFor(partitionGlobalId);
 
-        _exception.ThrowCachedExceptionIfAny(orgKey);
+        // Shared data first: what another drive of the org has fetched is served even to a drive
+        // whose own fetch failed. Only then this drive's own cached failure.
+        if (_cache.TryGetValue(orgKey, out var cachePerOrg)) return Enumerate(orgKey, cachePerOrg);
+        var failureKey = (orgKey, _drive.Name);
+        _exception.ThrowCachedExceptionIfAny(failureKey);
 
-        if (!_cache.TryGetValue(orgKey, out var cachePerOrg))
+        var partitionLock = _partitionLocks.GetOrAdd(orgKey, _ => new object());
+        lock (partitionLock)
         {
-            var partitionLock = _partitionLocks.GetOrAdd(orgKey, _ => new object());
-            lock (partitionLock)
+            if (!_cache.TryGetValue(orgKey, out cachePerOrg))
             {
-                if (!_cache.TryGetValue(orgKey, out cachePerOrg))
+                try
                 {
-                    try
+                    cachePerOrg = _getter(partitionGlobalId).ToList();
+                    // Run the initializer once, before publishing — it now
+                    // only handles entity-only derived state (drive-local
+                    // Path is set by the cmdlet on a per-emit ShallowClone copy).
+                    if (_initializer is not null)
                     {
-                        cachePerOrg = _getter(partitionGlobalId).ToList();
-                        // Run the initializer once, before publishing — it now
-                        // only handles entity-only derived state (drive-local
-                        // Path is set by the cmdlet on a per-emit ShallowClone copy).
-                        if (_initializer is not null)
+                        foreach (var t in cachePerOrg)
                         {
-                            foreach (var t in cachePerOrg)
-                            {
-                                if (t is not null) _initializer(t);
-                            }
+                            if (t is not null) _initializer(t);
                         }
-                        _cache[orgKey] = cachePerOrg;
                     }
-                    catch (Exception ex) when (ex is HttpResponseException or DeterministicApiException)
-                    {
-                        _exception.CacheException(orgKey, ex);
-                        throw;
-                    }
+                    _cache[orgKey] = cachePerOrg;
+                }
+                catch (Exception ex) when (ex is HttpResponseException or DeterministicApiException)
+                {
+                    _exception.CacheException(failureKey, ex);
+                    throw;
                 }
             }
         }
@@ -408,32 +414,32 @@ public class ListCachePerOrganization<T> : ITenantCacheClearable
         var partitionGlobalId = _drive.GetPartitionGlobalId()!;
         var orgKey = _drive.OrgKeyFor(partitionGlobalId);
 
-        _exceptionDetailed.ThrowCachedExceptionIfAny((orgKey, id));
+        // Shared data first, then this drive's own cached failure (see Get()).
+        if (_cacheDetailed.TryGetValue((orgKey, id), out var cachePerOrgDetailed)) return cachePerOrgDetailed;
+        var failureKey = (orgKey, _drive.Name, id);
+        _exceptionDetailed.ThrowCachedExceptionIfAny(failureKey);
 
-        if (!_cacheDetailed.TryGetValue((orgKey, id), out var cachePerOrgDetailed))
+        var partitionLock = _detailedPartitionLocks.GetOrAdd(orgKey, _ => new object());
+        lock (partitionLock)
         {
-            var partitionLock = _detailedPartitionLocks.GetOrAdd(orgKey, _ => new object());
-            lock (partitionLock)
+            if (!_cacheDetailed.TryGetValue((orgKey, id), out cachePerOrgDetailed))
             {
-                if (!_cacheDetailed.TryGetValue((orgKey, id), out cachePerOrgDetailed))
+                try
                 {
-                    try
+                    cachePerOrgDetailed = _getterDetailed(partitionGlobalId, id);
+                    // Run initializer once before publishing — entity-only
+                    // derived state. Drive-local Path is set by the cmdlet
+                    // on a per-emit ShallowClone copy.
+                    if (_initializer is not null && cachePerOrgDetailed is not null)
                     {
-                        cachePerOrgDetailed = _getterDetailed(partitionGlobalId, id);
-                        // Run initializer once before publishing — entity-only
-                        // derived state. Drive-local Path is set by the cmdlet
-                        // on a per-emit ShallowClone copy.
-                        if (_initializer is not null && cachePerOrgDetailed is not null)
-                        {
-                            _initializer(cachePerOrgDetailed);
-                        }
-                        _cacheDetailed[(orgKey, id)] = cachePerOrgDetailed;
+                        _initializer(cachePerOrgDetailed);
                     }
-                    catch (Exception ex) when (ex is HttpResponseException or DeterministicApiException)
-                    {
-                        _exceptionDetailed.CacheException((orgKey, id), ex);
-                        throw;
-                    }
+                    _cacheDetailed[(orgKey, id)] = cachePerOrgDetailed;
+                }
+                catch (Exception ex) when (ex is HttpResponseException or DeterministicApiException)
+                {
+                    _exceptionDetailed.CacheException(failureKey, ex);
+                    throw;
                 }
             }
         }
@@ -493,9 +499,11 @@ public class ListCachePerOrganization<T> : ITenantCacheClearable
         if (!string.IsNullOrEmpty(id))
         {
             _cacheDetailed?.TryRemove((orgKey, id), out var _);
+            _exceptionDetailed.ClearCache(k => k.orgKey == orgKey && k.id == id);
         }
         _cache.TryRemove(orgKey, out var _);
-        _exception.ClearCache(orgKey);
+        // Invalidation is org-wide, like the shared data: every drive's failure for this org goes.
+        _exception.ClearCache(k => k.orgKey == orgKey);
     }
 
     public void ClearCache()
@@ -516,7 +524,8 @@ public class ListCachePerOrganization<T> : ITenantCacheClearable
         }
 
         _cache.TryRemove(orgKey, out _);
-        _exception.ClearCache(orgKey);
+        _exception.ClearCache(k => k.orgKey == orgKey);
+        _exceptionDetailed.ClearCache(k => k.orgKey == orgKey);
     }
 
 }
@@ -529,7 +538,8 @@ public class SingleCachePerOrganization<T> : ITenantCacheClearable where T : cla
 
     // Cache per organization (static = shared across all drive instances)
     private static readonly ConcurrentDictionary<string, T> _cache = [];
-    private static readonly ExceptionsCachePer<string> _exception = new();
+    // Per (org, drive): see ListCachePerOrganization._exception.
+    private static readonly ExceptionsCachePer<(string orgKey, string drive)> _exception = new();
     // Per-partition lock: same partition → serialized fetch (no duplicate API
     // calls); different partitions → parallel.
     private static readonly ConcurrentDictionary<string, object> _partitionLocks = new();
@@ -557,31 +567,31 @@ public class SingleCachePerOrganization<T> : ITenantCacheClearable where T : cla
         // Stored under the org key (server + partition), fetched by the partition.
         var orgKey = _drive.OrgKeyFor(partitionGlobalId);
 
-        _exception.ThrowCachedExceptionIfAny(orgKey);
+        // Shared data first, then this drive's own cached failure (see ListCachePerOrganization).
+        if (_cache.TryGetValue(orgKey, out var entity)) return entity;
+        var failureKey = (orgKey, _drive.Name);
+        _exception.ThrowCachedExceptionIfAny(failureKey);
 
-        if (!_cache.TryGetValue(orgKey, out var entity))
+        var partitionLock = _partitionLocks.GetOrAdd(orgKey, _ => new object());
+        lock (partitionLock)
         {
-            var partitionLock = _partitionLocks.GetOrAdd(orgKey, _ => new object());
-            lock (partitionLock)
+            if (!_cache.TryGetValue(orgKey, out entity))
             {
-                if (!_cache.TryGetValue(orgKey, out entity))
+                try
                 {
-                    try
+                    entity = _getter(partitionGlobalId);
+                    if (entity is not null)
                     {
-                        entity = _getter(partitionGlobalId);
-                        if (entity is not null)
-                        {
-                            // Run initializer before publishing to the dictionary so concurrent readers
-                            // never observe an entity whose initialization is still in progress.
-                            _initializer?.Invoke(entity);
-                            _cache[orgKey] = entity;
-                        }
+                        // Run initializer before publishing to the dictionary so concurrent readers
+                        // never observe an entity whose initialization is still in progress.
+                        _initializer?.Invoke(entity);
+                        _cache[orgKey] = entity;
                     }
-                    catch (Exception ex) when (ex is HttpResponseException or DeterministicApiException)
-                    {
-                        _exception.CacheException(orgKey, ex);
-                        throw;
-                    }
+                }
+                catch (Exception ex) when (ex is HttpResponseException or DeterministicApiException)
+                {
+                    _exception.CacheException(failureKey, ex);
+                    throw;
                 }
             }
         }
@@ -625,7 +635,7 @@ public class SingleCachePerOrganization<T> : ITenantCacheClearable where T : cla
         if (string.IsNullOrEmpty(orgKey)) return;
 
         _cache.TryRemove(orgKey, out _);
-        _exception.ClearCache(orgKey);
+        _exception.ClearCache(k => k.orgKey == orgKey);
     }
 }
 
@@ -1011,7 +1021,8 @@ public class KeyedSingleCachePerOrganization<TKey, TEntity> : ITenantCacheCleara
     // Storage shared across all drives in the same closed generic instantiation.
     // Keyed by (org key = server + partition, TKey); see OrchDriveInfoBase.OrgKeyFor.
     private static readonly ConcurrentDictionary<(string orgKey, TKey key), TEntity?> _cache = new();
-    private static readonly ExceptionsCachePer<(string orgKey, TKey key)> _exceptions = new();
+    // Per (org, drive, key): see ListCachePerOrganization._exception.
+    private static readonly ExceptionsCachePer<(string orgKey, string drive, TKey key)> _exceptions = new();
     // Per-partition lock: same partition → serialized fetch; different
     // partitions → parallel. Previously a single global static lock serialized
     // every fetch across all orgs, which was correct but unnecessarily coarse.
@@ -1050,9 +1061,10 @@ public class KeyedSingleCachePerOrganization<TKey, TEntity> : ITenantCacheCleara
         var orgKey = _drive.OrgKeyFor(partitionGlobalId);
 
         var compositeKey = (orgKey, key);
-        _exceptions.ThrowCachedExceptionIfAny(compositeKey);
-
+        // Shared data first, then this drive's own cached failure (see ListCachePerOrganization).
         if (_cache.TryGetValue(compositeKey, out var cached)) return cached;
+        var failureKey = (orgKey, _drive.Name, key);
+        _exceptions.ThrowCachedExceptionIfAny(failureKey);
 
         // Serialize fetches within the same organization only — different orgs
         // are independent and can fetch in parallel.
@@ -1071,7 +1083,7 @@ public class KeyedSingleCachePerOrganization<TKey, TEntity> : ITenantCacheCleara
             }
             catch (Exception ex) when (ex is HttpResponseException or DeterministicApiException)
             {
-                _exceptions.CacheException(compositeKey, ex);
+                _exceptions.CacheException(failureKey, ex);
                 throw;
             }
         }
@@ -1090,7 +1102,7 @@ public class KeyedSingleCachePerOrganization<TKey, TEntity> : ITenantCacheCleara
 
         var compositeKey = (orgKey, key);
         _cache.TryRemove(compositeKey, out _);
-        _exceptions.ClearCache(compositeKey);
+        _exceptions.ClearCache(k => k.orgKey == orgKey && k.key.Equals(key));
     }
 
     public void ClearCache()
@@ -1119,7 +1131,8 @@ public class KeyedListCachePerOrganization<TKey, TEntity> : ITenantCacheClearabl
     where TKey : notnull, IEquatable<TKey>
 {
     private static readonly ConcurrentDictionary<(string orgKey, TKey key), List<TEntity>> _cache = new();
-    private static readonly ExceptionsCachePer<(string orgKey, TKey key)> _exceptions = new();
+    // Per (org, drive, key): see ListCachePerOrganization._exception.
+    private static readonly ExceptionsCachePer<(string orgKey, string drive, TKey key)> _exceptions = new();
     // Per-partition lock — see KeyedSingleCachePerOrganization.
     private static readonly ConcurrentDictionary<string, object> _partitionLocks = new();
 
@@ -1159,9 +1172,10 @@ public class KeyedListCachePerOrganization<TKey, TEntity> : ITenantCacheClearabl
         var orgKey = _drive.OrgKeyFor(partitionGlobalId);
 
         var compositeKey = (orgKey, key);
-        _exceptions.ThrowCachedExceptionIfAny(compositeKey);
-
+        // Shared data first, then this drive's own cached failure (see ListCachePerOrganization).
         if (_cache.TryGetValue(compositeKey, out var list)) return list.AsReadOnly();
+        var failureKey = (orgKey, _drive.Name, key);
+        _exceptions.ThrowCachedExceptionIfAny(failureKey);
 
         var partitionLock = _partitionLocks.GetOrAdd(orgKey, _ => new object());
         lock (partitionLock)
@@ -1180,7 +1194,7 @@ public class KeyedListCachePerOrganization<TKey, TEntity> : ITenantCacheClearabl
             }
             catch (Exception ex) when (ex is HttpResponseException or DeterministicApiException)
             {
-                _exceptions.CacheException(compositeKey, ex);
+                _exceptions.CacheException(failureKey, ex);
                 throw;
             }
         }
@@ -1195,7 +1209,7 @@ public class KeyedListCachePerOrganization<TKey, TEntity> : ITenantCacheClearabl
 
         var compositeKey = (orgKey, key);
         _cache.TryRemove(compositeKey, out _);
-        _exceptions.ClearCache(compositeKey);
+        _exceptions.ClearCache(k => k.orgKey == orgKey && k.key.Equals(key));
     }
 
     public void ClearCache()

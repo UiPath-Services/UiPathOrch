@@ -35,7 +35,8 @@ public class PmGroupMembersCache : ITenantCacheClearable
     // plus the partitionGlobalId (OrchDriveInfoBase.OrgKeyFor). null value
     // = "API confirmed this name has no member" (negative caching).
     private static readonly ConcurrentDictionary<(string orgKey, string kind, string name), PmGroupMember?> _cache = new();
-    private static readonly ExceptionsCachePer<string> _exceptions = new();
+    // Per (org, drive): see ListCachePerOrganization._exception.
+    private static readonly ExceptionsCachePer<(string orgKey, string drive)> _exceptions = new();
     private static readonly object _lock = new();
 
     public PmGroupMembersCache(OrchDriveInfoBase drive)
@@ -59,8 +60,7 @@ public class PmGroupMembersCache : ITenantCacheClearable
         var partitionGlobalId = _drive.GetPartitionGlobalId();
         if (string.IsNullOrEmpty(partitionGlobalId)) return new Dictionary<string, PmGroupMember?>();
         var orgKey = _drive.OrgKeyFor(partitionGlobalId);
-
-        _exceptions.ThrowCachedExceptionIfAny(orgKey);
+        var failureKey = (orgKey, _drive.Name);
 
         var inputNames = names
             .Where(n => !string.IsNullOrEmpty(n))
@@ -74,6 +74,9 @@ public class PmGroupMembersCache : ITenantCacheClearable
 
         if (uncached.Count > 0)
         {
+            // Names another drive of the org has resolved are served above; this drive's own
+            // cached failure stops only a fetch it would have to make itself.
+            _exceptions.ThrowCachedExceptionIfAny(failureKey);
             lock (_lock)
             {
                 // Re-check inside the lock — another thread may have populated.
@@ -96,7 +99,7 @@ public class PmGroupMembersCache : ITenantCacheClearable
                     }
                     catch (Exception ex) when (ex is HttpResponseException or DeterministicApiException)
                     {
-                        _exceptions.CacheException(orgKey, ex);
+                        _exceptions.CacheException(failureKey, ex);
                         throw;
                     }
                 }
@@ -126,6 +129,6 @@ public class PmGroupMembersCache : ITenantCacheClearable
         {
             _cache.TryRemove(k, out _);
         }
-        _exceptions.ClearCache(orgKey);
+        _exceptions.ClearCache(k => k.orgKey == orgKey);
     }
 }

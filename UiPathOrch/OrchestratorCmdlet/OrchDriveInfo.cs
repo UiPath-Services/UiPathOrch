@@ -1147,7 +1147,17 @@ public partial class OrchDriveInfo : OrchDriveInfoBase
 
         // Keyed by the tenant's portal GUID (TenantAllocation.tenant.id).
         PmLicenseProductAllocations = new(this, OrchAPISession.GetPmLicenseProductAllocations);
-        PmServiceLicenses = new(this, (partitionGlobalId, tenantGlobalId) => OrchAPISession.GetPmServiceLicenses(partitionGlobalId, tenantGlobalId));
+        // The services to ask about come from the tenant's row of the org-cached allocations
+        // ("tenant" is the pseudo-service granting the consumable units, not in that row). Read
+        // through PmLicenseAllocations, not the API: per tenant, the API read sent the same
+        // tenantAllocations GET once for every tenant of the organization.
+        PmServiceLicenses = new(this, (partitionGlobalId, tenantGlobalId) =>
+        {
+            var tenantRow = PmLicenseAllocations.Get()
+                .FirstOrDefault(a => string.Equals(a?.tenant?.id, tenantGlobalId, StringComparison.OrdinalIgnoreCase));
+            var services = (tenantRow?.services ?? []).Concat(["tenant"]).Distinct();
+            return OrchAPISession.GetPmServiceLicenses(partitionGlobalId, tenantGlobalId, services);
+        });
 
         PmLicensedGroups = new(this,
             OrchAPISession.GetPmLicensedGroups,
