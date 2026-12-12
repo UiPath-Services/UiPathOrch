@@ -20,6 +20,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   allocations once.** Reading one tenant's service licences fetched the whole organization's
   tenant allocations again, past the cache, so a four-tenant organization sent the same request
   five times. It now comes from the cache the cmdlets already filled.
+- **Copying a queue no longer falls back to the default retention policy when the source's could
+  not be read.** From an on-premises Orchestrator the retention setting is a separate request, and
+  its failure was ignored: `Copy-OrchQueue` and `Copy-Item` created the queue with Delete after 30
+  days, with no error or warning, whatever the source had. Now that queue is not created, an error
+  says why, and the copy goes on to the next one. `Get-OrchQueue -ExportCsv` likewise reports an
+  error and leaves the queue out, instead of writing a row with empty retention columns.
 
 ## [1.26.0] - 2026-11-22
 

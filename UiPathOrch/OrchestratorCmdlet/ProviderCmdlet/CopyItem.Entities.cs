@@ -1271,7 +1271,7 @@ public partial class OrchProvider
                 }
                 catch (Exception ex)
                 {
-                    _this.WriteError(new ErrorRecord(new OrchException(target, $"{msg}: Failed to get queue info", ex), "GetQueueError", ErrorCategory.InvalidOperation, target));
+                    _this.WriteError(new ErrorRecord(new OrchException(target, $"{msg}: not created, because the queue's details or retention setting could not be read", ex), "GetQueueError", ErrorCategory.InvalidOperation, target));
                     continue;
                 }
                 if (srcQueue is null)

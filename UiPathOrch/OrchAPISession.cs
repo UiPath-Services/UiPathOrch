@@ -1298,19 +1298,15 @@ public partial class OrchAPISession : IDisposable
 
             if (Supports(OrchApiFloor.QueueRetentionMerge)) // && ApiVersion < 19)
             {
-                try
+                // A failure here must reach the caller. Swallowed, it looks like "no retention
+                // set", and a copy then creates the queue with the default policy (Delete after
+                // 30 days), which can delete items the source archives or keeps for longer.
+                var retention = GetQueueRetention(folderId, queueId);
+                if (retention is not null)
                 {
-                    var retention = GetQueueRetention(folderId, queueId);
-                    if (retention is not null)
-                    {
-                        queue.RetentionAction = retention.Action;
-                        queue.RetentionPeriod = retention.Period;
-                        queue.RetentionBucketId = retention.BucketId;
-                    }
-                }
-                catch
-                {
-                    // Is it OK to swallow this?
+                    queue.RetentionAction = retention.Action;
+                    queue.RetentionPeriod = retention.Period;
+                    queue.RetentionBucketId = retention.BucketId;
                 }
             }
 
